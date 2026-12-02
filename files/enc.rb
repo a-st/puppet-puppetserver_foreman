@@ -12,11 +12,52 @@ require 'yaml'
 
 if RbConfig::CONFIG['host_os'] =~ /freebsd|dragonfly/i
   $settings_file ||= '/usr/local/etc/puppet/foreman.yaml'
+  $custom_trusted_oid_mapping_file ||= '/usr/local/etc/puppet/custom_trusted_oid_mapping.yaml'
 else
   $settings_file ||= File.exist?('/etc/puppetlabs/puppet/foreman.yaml') ? '/etc/puppetlabs/puppet/foreman.yaml' : '/etc/puppet/foreman.yaml'
+  $custom_trusted_oid_mapping_file ||= File.exist?('/etc/puppetlabs/puppet/custom_trusted_oid_mapping.yaml') ? '/etc/puppetlabs/puppet/custom_trusted_oid_mapping.yaml' : '/etc/puppet/custom_trusted_oid_mapping.yaml'
 end
 
 SETTINGS = YAML.load_file($settings_file)
+
+if SETTINGS[:include_trusted_facts]
+  require 'openssl'
+end
+
+PUPPET_OIDS = {
+  # ppRegCertExt OIDs
+  '1.3.6.1.4.1.34380.1.1.1' => 'pp_uuid',
+  '1.3.6.1.4.1.34380.1.1.2' => 'pp_instance_id',
+  '1.3.6.1.4.1.34380.1.1.3' => 'pp_image_name',
+  '1.3.6.1.4.1.34380.1.1.4' => 'pp_preshared_key',
+  '1.3.6.1.4.1.34380.1.1.5' => 'pp_cost_center',
+  '1.3.6.1.4.1.34380.1.1.6' => 'pp_product',
+  '1.3.6.1.4.1.34380.1.1.7' => 'pp_project',
+  '1.3.6.1.4.1.34380.1.1.8' => 'pp_application',
+  '1.3.6.1.4.1.34380.1.1.9' => 'pp_service',
+  '1.3.6.1.4.1.34380.1.1.10' => 'pp_employee',
+  '1.3.6.1.4.1.34380.1.1.11' => 'pp_created_by',
+  '1.3.6.1.4.1.34380.1.1.12' => 'pp_environment',
+  '1.3.6.1.4.1.34380.1.1.13' => 'pp_role',
+  '1.3.6.1.4.1.34380.1.1.14' => 'pp_software_version',
+  '1.3.6.1.4.1.34380.1.1.15' => 'pp_department',
+  '1.3.6.1.4.1.34380.1.1.16' => 'pp_cluster',
+  '1.3.6.1.4.1.34380.1.1.17' => 'pp_provisioner',
+  '1.3.6.1.4.1.34380.1.1.18' => 'pp_region',
+  '1.3.6.1.4.1.34380.1.1.19' => 'pp_datacenter',
+  '1.3.6.1.4.1.34380.1.1.20' => 'pp_zone',
+  '1.3.6.1.4.1.34380.1.1.21' => 'pp_network',
+  '1.3.6.1.4.1.34380.1.1.22' => 'pp_securitypolicy',
+  '1.3.6.1.4.1.34380.1.1.23' => 'pp_cloudplatform',
+  '1.3.6.1.4.1.34380.1.1.24' => 'pp_apptier',
+  '1.3.6.1.4.1.34380.1.1.25' => 'pp_hostname',
+  '1.3.6.1.4.1.34380.1.1.26' => 'pp_owner',
+  # ppAuthCertExt OIDs
+  '1.3.6.1.4.1.34380.1.3.1' => 'pp_authorization',
+  '1.3.6.1.4.1.34380.1.3.2' => 'pp_auth_auto_renew',
+  '1.3.6.1.4.1.34380.1.3.13' => 'pp_auth_role',
+  '1.3.6.1.4.1.34380.1.3.39' => 'pp_cli_auth',
+}.freeze
 
 # Default external encoding
 if defined?(Encoding)
@@ -29,6 +70,10 @@ end
 
 def puppetdir
   SETTINGS[:puppetdir] || raise("Must provide puppet base directory in #{$settings_file}")
+end
+
+def puppetssldir
+  SETTINGS[:puppetssldir] || raise("Must provide puppet ssl directory in #{$settings_file}")
 end
 
 def puppetuser
@@ -60,6 +105,28 @@ def stat_file(certname)
   FileUtils.mkdir_p "#{puppetdir}/yaml/foreman/"
   "#{puppetdir}/yaml/foreman/#{certname}.yaml"
 end
+
+def cert_file(certname)
+  File.join(puppetssldir, "certs", "#{certname}.pem")
+end
+
+def self.custom_trusted_oid_mapping()
+  return {} unless File.readable?($custom_trusted_oid_mapping_file)
+
+  custom_trusted_oids = {}
+  mapping = YAML.load_file($custom_trusted_oid_mapping_file)
+  mapping['oid_mapping'].keys.each do |oid|
+    shortname = mapping['oid_mapping'][oid].fetch("shortname", nil)
+    if shortname.nil?
+      $stderr.puts "Error loading ssl custom OIDs mapping file from '#{$custom_trusted_oid_mapping_file}': incomplete definition of oid '#{oid}'"
+      next
+    end
+    custom_trusted_oids.store(oid, shortname)
+  end
+  custom_trusted_oids
+end
+
+OID_MAPPING = PUPPET_OIDS.merge(self.custom_trusted_oid_mapping()).freeze
 
 def tsecs
   SETTINGS[:timeout] || 10
@@ -176,6 +243,47 @@ def process_all_facts(http_requests)
   end
 end
 
+def asn1_encoded?(data)
+  return false unless data.is_a?(String) && !data.empty?
+
+  asn1 = OpenSSL::ASN1.decode(data)
+  asn1.to_der.bytesize == data.bytesize
+rescue OpenSSL::ASN1::ASN1Error
+  false
+end
+
+def asn1_to_ruby(data)
+  case data
+  when OpenSSL::ASN1::Sequence, OpenSSL::ASN1::Set
+    data.value.map { |child| asn1_to_ruby(child) }
+  when OpenSSL::ASN1::OctetString, OpenSSL::ASN1::BitString
+    data.value.unpack1('H*').scan(/../).join(':').upcase
+  else
+    data.value
+  end
+end
+
+def extract_trusted_facts(certname)
+  cert_path = cert_file(certname)
+  return nil unless File.readable?(cert_path)
+
+  trusted_facts = {}
+  cert = OpenSSL::X509::Certificate.new(File.read(cert_path))
+  cert.extensions.each do |ext|
+    oid = ext.oid
+    key = OID_MAPPING.fetch(oid, oid)
+    asn1 = OpenSSL::ASN1.decode(ext.to_der)
+    data = asn1.value.last.value
+
+    if asn1_encoded?(data)
+      trusted_facts[key] = asn1_to_ruby(OpenSSL::ASN1.decode(data))
+    else
+      trusted_facts[key] = data
+    end
+  end
+  trusted_facts
+end
+
 def build_body(certname,filename)
   puppet_facts = parse_file(filename)
   hostname     = puppet_facts['values']['fqdn'] || certname
@@ -198,6 +306,11 @@ def build_body(certname,filename)
     puppet_facts['values']['puppetmaster_fqdn'] = Facter.value('networking.fqdn').to_s
   rescue LoadError
     puppet_facts['values']['puppetmaster_fqdn'] = `hostname -f`.strip
+  end
+
+  if SETTINGS[:include_trusted_facts]
+    trusted = extract_trusted_facts(certname)
+    puppet_facts['values']['trusted'] = trusted if trusted
   end
 
   # filter any non-printable char from the value, if it is a String

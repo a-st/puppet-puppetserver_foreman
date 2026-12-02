@@ -6,9 +6,11 @@
 :ssl_key: "<%= @ssl_key %>"
 <% end -%>
 :puppetdir: "<%= @puppet_home %>"
+:puppetssldir: "<%= @puppet_ssldir %>"
 :puppetuser: "<%= @puppet_user %>"
 :facts: <%= @enc_upload_facts %>
 :fact_extension: "<%= @enc_fact_extension %>"
+:include_trusted_facts: <%= @enc_include_trusted_facts %>
 :timeout: <%= @enc_timeout %>
 :report_timeout: <%= @reports_timeout %>
 :report_retry_limit: <%= @report_retry_limit %>
